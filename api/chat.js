@@ -45,6 +45,38 @@ function detectMcqRequest({ message = '', chapter = '', isMcq = false }) {
   );
 }
 
+function normalizeBanglaText(str) {
+  return String(str || '')
+    .replace(/^[কখগঘabcdABCD][).:\-\s]+/, '')
+    .replace(/['"“”‘’।.,]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function resolveVerifiedAnswerIndex(options, rawAns, correctAnswerText, expText) {
+  const normOpts = options.map(normalizeBanglaText);
+  if (correctAnswerText && typeof correctAnswerText === 'string') {
+    const target = normalizeBanglaText(correctAnswerText);
+    if (target) {
+      const exactIdx = normOpts.findIndex((o) => o === target);
+      if (exactIdx !== -1) return exactIdx;
+      const partialIdx = normOpts.findIndex((o) => o.includes(target) || target.includes(o));
+      if (partialIdx !== -1) return partialIdx;
+    }
+  }
+  const idx = Number.isInteger(rawAns) && rawAns >= 0 && rawAns <= 3 ? rawAns : 0;
+  if (expText && typeof expText === 'string') {
+    const normExp = normalizeBanglaText(expText);
+    const matched = [];
+    normOpts.forEach((optNorm, i) => {
+      if (optNorm.length >= 2 && normExp.includes(optNorm)) matched.push(i);
+    });
+    if (matched.length === 1 && matched[0] !== idx) return matched[0];
+  }
+  return idx;
+}
+
 function repairStringLiterals(jsonLikeText) {
   let out = '';
   let inString = false;
@@ -52,7 +84,6 @@ function repairStringLiterals(jsonLikeText) {
 
   for (let i = 0; i < jsonLikeText.length; i++) {
     const ch = jsonLikeText[i];
-
     if (escaped) {
       if (!/["\\/bfnrtu]/.test(ch)) {
         out = out.slice(0, -1) + '\\\\' + ch;
@@ -62,32 +93,18 @@ function repairStringLiterals(jsonLikeText) {
       escaped = false;
       continue;
     }
-
     if (ch === '\\') {
-      if (!inString) {
-        out += '\\\\';
-      } else {
-        out += ch;
-        escaped = true;
-      }
+      if (!inString) out += '\\\\';
+      else { out += ch; escaped = true; }
       continue;
     }
-
     if (ch === '"') {
-      if (!inString) {
-        inString = true;
-        out += ch;
-      } else {
+      if (!inString) { inString = true; out += ch; }
+      else {
         let j = i + 1;
         while (j < jsonLikeText.length && /\s/.test(jsonLikeText[j])) j++;
         const nextChar = jsonLikeText[j];
-        if (
-          nextChar === ':' ||
-          nextChar === ',' ||
-          nextChar === ']' ||
-          nextChar === '}' ||
-          j >= jsonLikeText.length
-        ) {
+        if (nextChar === ':' || nextChar === ',' || nextChar === ']' || nextChar === '}' || j >= jsonLikeText.length) {
           inString = false;
           out += ch;
         } else {
@@ -96,18 +113,31 @@ function repairStringLiterals(jsonLikeText) {
       }
       continue;
     }
-
     if (inString && (ch === '\n' || ch === '\r')) {
       if (ch === '\r' && jsonLikeText[i + 1] === '\n') i++;
       out += '\\n';
       continue;
     }
-
     out += ch;
   }
-
   if (inString) out += '"';
   return out;
+}
+
+function normalizeQuestionItem(item) {
+  if (!item || typeof item.q !== 'string' || !Array.isArray(item.options)) return null;
+  const opts = item.options
+    .slice(0, 4)
+    .map((o) => String(o ?? '').replace(/^[কখগঘ][).:\-\s]+/, '').trim());
+  while (opts.length < 4) opts.push('কোনোটিই নয়');
+  const exp = String(item.exp ?? '').trim();
+  const verifiedAns = resolveVerifiedAnswerIndex(opts, item.ans, item.correct_answer, exp);
+  let finalExp = exp;
+  const correctOptText = opts[verifiedAns];
+  if (finalExp && correctOptText && !normalizeBanglaText(finalExp).includes(normalizeBanglaText(correctOptText))) {
+    finalExp = `সঠিক উত্তর: ${correctOptText}। ${finalExp}`;
+  }
+  return { q: item.q.trim(), options: opts, ans: verifiedAns, exp: finalExp };
 }
 
 function sanitizeMcqJson(rawText) {
@@ -132,77 +162,35 @@ function sanitizeMcqJson(rawText) {
 
   try {
     const parsed = JSON.parse(candidate);
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.questions)
-      ? parsed.questions
-      : null;
-
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.questions) ? parsed.questions : null;
     if (arr && arr.length > 0) {
-      const validItems = arr
-        .filter((item) => item && typeof item.q === 'string' && Array.isArray(item.options))
-        .map((item) => {
-          const opts = item.options.slice(0, 4).map((o) => String(o ?? '').trim());
-          while (opts.length < 4) opts.push('কোনোটিই নয়');
-          const ansNum = Number.isInteger(item.ans) && item.ans >= 0 && item.ans <= 3 ? item.ans : 0;
-          return {
-            q: item.q.trim(),
-            options: opts,
-            ans: ansNum,
-            exp: String(item.exp ?? '').trim()
-          };
-        })
-        .filter((item) => item.q.length > 0);
-
-      if (validItems.length > 0) {
-        return JSON.stringify(validItems);
-      }
+      const validItems = arr.map(normalizeQuestionItem).filter((x) => x && x.q.length > 0);
+      if (validItems.length > 0) return JSON.stringify(validItems);
     }
   } catch (_) {}
 
   const objects = [];
-  let depth = 0;
-  let objStart = -1;
-  let inStr = false;
-  let esc = false;
-
+  let depth = 0, objStart = -1, inStr = false, esc = false;
   for (let i = 0; i < candidate.length; i++) {
     const c = candidate[i];
     if (esc) { esc = false; continue; }
     if (c === '\\') { esc = true; continue; }
     if (c === '"') { inStr = !inStr; continue; }
     if (inStr) continue;
-
-    if (c === '{') {
-      if (depth === 0) objStart = i;
-      depth++;
-    } else if (c === '}') {
+    if (c === '{') { if (depth === 0) objStart = i; depth++; }
+    else if (c === '}') {
       depth--;
       if (depth === 0 && objStart !== -1) {
         const piece = candidate.slice(objStart, i + 1).replace(/,\s*([\]}])/g, '$1');
         try {
-          const obj = JSON.parse(piece);
-          if (obj && typeof obj.q === 'string' && Array.isArray(obj.options)) {
-            const opts = obj.options.slice(0, 4).map((o) => String(o ?? '').trim());
-            while (opts.length < 4) opts.push('কোনোটিই নয়');
-            objects.push({
-              q: obj.q.trim(),
-              options: opts,
-              ans: Number.isInteger(obj.ans) && obj.ans >= 0 && obj.ans <= 3 ? obj.ans : 0,
-              exp: String(obj.exp ?? '').trim()
-            });
-          }
+          const normalized = normalizeQuestionItem(JSON.parse(piece));
+          if (normalized && normalized.q.length > 0) objects.push(normalized);
         } catch (_) {}
         objStart = -1;
       }
     }
   }
-
-  if (objects.length > 0) {
-    return JSON.stringify(objects);
-  }
-
-  return null;
+  return objects.length > 0 ? JSON.stringify(objects) : null;
 }
 
 export default async function handler(req, res) {
@@ -217,10 +205,12 @@ export default async function handler(req, res) {
   const mcqMode = detectMcqRequest({ message, chapter, isMcq });
 
   const systemInstruction = mcqMode
-    ? `তুমি বাংলাদেশের নবম-দশম (SSC) শ্রেণির NCTB পাঠ্যবই অনুসারে একজন অভিজ্ঞ জীববিজ্ঞান শিক্ষক (BioAI)।
-তোমাকে অবশ্যই বৈধ JSON ফরম্যাটে উত্তর দিতে হবে। কোনো Markdown কোড ব্লক (\`\`\`), [H], [S], [E], [L] ট্যাগ বা অতিরিক্ত কোনো লেখা যোগ করবে না।
-আউটপুট অবশ্যই নিচের JSON অবজেক্ট ফরম্যাটে হতে হবে:
-{"questions":[{"q":"প্রশ্ন","options":["ক অপশন","খ অপশন","গ অপশন","ঘ অপশন"],"ans":0,"exp":"সঠিক ব্যাখ্যা"}]}`
+    ? `তুমি বাংলাদেশের নবম-দশম (SSC) শ্রেণির NCTB পাঠ্যবই অনুসারে একজন অত্যন্ত নির্ভুল জীববিজ্ঞান শিক্ষক (BioAI)।
+নিয়ম:
+১. প্রতিটি প্রশ্ন, বৈজ্ঞানিক নাম, অঙ্গ বা শারীরবৃত্তীয় তথ্য NCTB জীববিজ্ঞান পাঠ্যবই অনুযায়ী ১০০% সঠিক হতে হবে।
+২. প্রথমে "correct_answer" ফিল্ডে সঠিক অপশনের হুবহু লেখা লিখবে, তারপর "ans" ফিল্ডে (0, 1, 2 বা 3) সঠিক ইনডেক্স দেবে এবং "exp" ফিল্ডে সঠিক ব্যাখ্যা লিখবে।
+৩. কোনো Markdown বা অতিরিক্ত লেখা ছাড়া শুধুমাত্র নিচের JSON অবজেক্টে উত্তর দেবে:
+{"questions":[{"q":"প্রশ্ন","options":["অপশন ০","অপশন ১","অপশন ২","অপশন ৩"],"correct_answer":"অপশন ০","ans":0,"exp":"সঠিক ব্যাখ্যা"}]}`
     : `তুমি বাংলাদেশের নবম-দশম (SSC) শ্রেণির NCTB পাঠ্যবই অনুসারে একজন অভিজ্ঞ ও বন্ধুত্বপূর্ণ জীববিজ্ঞান শিক্ষক (BioAI)।
 তোমার কাজ:
 1. সহজ, প্রাঞ্জল ও শুদ্ধ বাংলায় জীববিজ্ঞানের জটিল বিষয়, প্রক্রিয়া ও বৈজ্ঞানিক নামসমূহ ধাপে ধাপে বুঝিয়ে দেওয়া।
@@ -236,7 +226,7 @@ export default async function handler(req, res) {
     promptText = `[অধ্যায়: ${chapter}]\n${promptText}`;
   }
   if (isMcq && !promptText.trim()) {
-    promptText = `${chapter ? chapter + ' অধ্যায়ের' : 'নবম-দশম জীববিজ্ঞানের'} ওপর ২৫টি গুরুত্বপূর্ণ MCQ প্রশ্ন তৈরি করো (উত্তর ও ব্যাখ্যাসহ)।`;
+    promptText = `${chapter ? chapter + ' অধ্যায়ের' : 'নবম-দশম জীববিজ্ঞানের'} ওপর ৫টি গুরুত্বপূর্ণ MCQ প্রশ্ন তৈরি করো (উত্তর ও ব্যাখ্যাসহ)।`;
   }
   if (mcqMode) {
     promptText += `\n\nগুরুত্বপূর্ণ নির্দেশনা: উত্তরটি অবশ্যই {"questions": [...]} আকারের valid JSON object হিসেবে দেবে।`;
@@ -263,7 +253,7 @@ export default async function handler(req, res) {
 
   const groqModels = image
     ? ['qwen/qwen3.8-27b', 'meta-llama/llama-4-scout-17b-16e-instruct']
-    : ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+    : ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'];
 
   let lastError = '';
   for (const model of groqModels) {
@@ -272,7 +262,7 @@ export default async function handler(req, res) {
       const payload = {
         model,
         messages,
-        temperature: mcqMode ? 0.35 : 0.5,
+        temperature: mcqMode ? 0.15 : 0.5,
         max_tokens: 8192
       };
       if (mcqMode && !image) {
